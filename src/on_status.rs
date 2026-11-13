@@ -38,7 +38,7 @@ use std::io::Write;
 
 use oxideav_core::{Error, Result};
 
-use crate::amf0::{self, parse_amf0_value, AmfValue};
+use crate::amf0::{self, AmfValue, parse_amf0_value};
 
 /// AMF0 command name for the NetConnection status command.
 pub const COMMAND_NAME: &str = "onStatus";
@@ -67,6 +67,7 @@ pub const LEVEL_STATUS: &str = "status";
 /// they are serialised after the four spec-named ones in insertion
 /// order.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct OnStatusInfo {
     /// `code` — a string identifying the event that occurred
     /// (e.g. `NetConnection.Connect.Success`,
