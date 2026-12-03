@@ -9,13 +9,133 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `FlvDemuxer::scan_to_end()`: the opt-in single pass over tag headers
+  that `open` never makes — indexes every sync point and, for a file
+  that declares no duration, derives one from the last media tag.
+
+- Scheduled `Fuzz` workflow (daily, 30 minutes) and two structured fuzz
+  targets: `demux_seek` (tag-structured files with fuzz-controlled
+  bodies, forged sizes, wrong back-pointers, raw injections and
+  truncation, driven through `open` / `next_packet` / `seek_to` /
+  `set_active_streams`) and `mux_roundtrip` (fuzz-chosen codecs,
+  options and packets through `FlvMuxer` and back). `demuxer_open_next`
+  now supplies the file header itself so mutation reaches the tag
+  stream (edge coverage 61 → 2 382 in two minutes).
+
+- `tests/crosscheck.rs`: ten codec pairs (legacy and Enhanced-RTMP
+  FourCC) written by a black-box writer are opened here and compared
+  with a black-box reader's stream facts and packet counts; the packets
+  are remuxed with `FlvMuxer` and the black-box reader must report the
+  same for our file and decode from a seek point in it. Skipped at run
+  time when the tools are absent.
+- `amf0::MAX_NESTING`, `amf3::MAX_NESTING`, `amf3::MAX_DECODED`.
+
+- `FlvMuxer` — a streaming `oxideav_core::Muxer`, registered as the
+  `flv` muxer (`open_muxer`, `open_muxer_concrete`,
+  `open_muxer_with_options` + `FlvMuxerOptions`). Each packet is written
+  as one tag as it arrives (64 KiB coalescing buffer, no per-packet
+  allocation, large payloads handed to the sink uncopied); the trailer
+  rewrites `onMetaData` `duration` / `filesize` / measured data rates
+  in place when the sink can seek and leaves valid placeholders when it
+  cannot. Carries the legacy audio / video codecs, AVC + AAC with
+  sequence headers and composition time, and the Enhanced-RTMP FourCC
+  codecs (`h265`, `h266`, `av1`, `vp9`, `vp8`, `opus`, `flac`, `ac3`,
+  `eac3`); mid-stream configuration changes become new sequence
+  headers; text metadata through `Muxer::set_metadata`.
+- `FlvMuxerOptions::with_keyframe_index(n)` reserves an
+  `onMetaData.keyframes` table of `n` entries that the trailer fills in
+  place (thinned evenly when the stream has more key frames).
+- `benches/long_file.rs`: one-hour synthetic file — open cost, demux
+  packets/s, seek latency, mux packets/s, peak heap and I/O calls.
+
+- Demuxer: `FlvDemuxer::stats()` → `FlvDemuxStats` (wrong
+  `PreviousTagSize` fields, timestamp wraps and discontinuities, unknown
+  tag types skipped, late / changed configuration records, mid-stream
+  codec switches, "stopped inside a cut-off tag", rejected keyframe
+  table) and `FlvDemuxer::indexed_sync_points()`.
+- Demuxer: timestamps are carried from the 24 + 8-bit wire field onto a
+  64-bit timeline, across the 32-bit wrap (49.7 days) and across a
+  24-bit wrap by writers that never fill `TimestampExtended`.
+- Demuxer: a sync-point index built as a by-product of reading (capped
+  at 65 536 entries), so files without an `onMetaData` keyframe table
+  seek by bisection inside the part already seen and by a header-only
+  walk beyond it.
+- Demuxer: files that are still being written — `next_packet` stops with
+  `Eof` at the last complete tag and continues from there once the file
+  has grown; seeks see the newly arrived key frames.
+- Demuxer: configuration records that arrive late or change mid-stream
+  update the stream's `extradata` (and are emitted as `header` packets);
+  a mid-stream codec switch rebuilds the stream parameters; PCM / ADPCM /
+  Nellymoser layout changes follow the tag header.
+- Demuxer: a stream declared by the file header flag plus
+  `audiocodecid` / `videocodecid` whose first tag lies beyond the
+  discovery window gets its slot at open and fills in when the tag
+  arrives; script tags past the discovery window (late `onMetaData`,
+  cue points) join the metadata when first read.
+- Demuxer: `flv.conflict.*` metadata entries wherever `onMetaData` or
+  the header flags contradict the tags (the tags win).
+- Demuxer: `Demuxer::set_active_streams` — tags of inactive streams are
+  stepped over without copying their payload.
+
 - `ExAudioTagHeader::new(packet_type)`,
   `ExVideoTagHeader::new(frame_type, packet_type)`,
   `MultichannelConfig::new(order, channel_count)`, `ModExEntry::new`,
   `Default` on `Amf3Array` / `Amf3Object`, and `with_*` setters on those
   plus `ColorInfo`, `ColorConfig`, `HdrCll`, `HdrMdcv`.
 
+### Fixed
+
+- AMF0 and AMF3 parsers recursed without bound on nested arrays /
+  objects: a script tag of nested array markers could exhaust the
+  stack. Nesting is limited to 64 levels.
+- AMF3 references expanded without bound: a short run of references to
+  one large string or array could decode to gigabytes. The total decoded
+  size of one value is limited to 64 MiB.
+- AMF0 strict arrays whose declared count exceeds the remaining data
+  are rejected before any element is parsed.
+- `onCuePoint` numbering scanned the whole metadata bag per cue point
+  (quadratic) and could overflow on a crafted `cuepoint.4294967295.*`
+  key.
+- `FlvMuxer` clears the header's audio / video flag for a stream that
+  never produced a tag, and pads its reserved keyframe table after the
+  value's end marker (a string filler property made a black-box reader
+  abandon `onMetaData`).
+- Fuzz harnesses: `script_metadata_roundtrip` panicked on every input
+  (its file had no media tags, so it never opened) and `amf3_roundtrip`
+  compared NaN-carrying values with `==`.
+
 ### Changed
+
+- A sync point is a coded key frame: AVC sequence headers /
+  end-of-sequence markers and Ex `SequenceStart` / `SequenceEnd` /
+  `Metadata` tags carry key-frame type bits but are no longer seek
+  targets.
+- A frame tag that holds only its framing bytes (some writers close a
+  stream with one) yields no packet.
+- `flv.conflict.header_flags` is reported for a stream the header
+  promises but the file lacks only once the whole file has been seen.
+- The metadata bag stops growing at 65 536 entries.
+
+- Demuxer I/O goes through one 64 KiB sliding window: a tag is parsed
+  in place and its payload copied once (was: four `read` + three `seek`
+  calls and two allocations per tag). The input's length is never
+  queried.
+- `open` is bounded at 256 tags / 4 MiB and keeps looking, within that
+  window, for a configuration record that follows the first frames.
+- `seek_to` lands on the last sync point **at or before** the target
+  (was: the first key frame at or after it when no keyframe table was
+  present). The `onMetaData` keyframe table is verified against the file
+  before it is trusted, and a table listing only some key frames still
+  gives the exact answer.
+- A file cut inside a tag now ends with `Eof` after the last complete
+  tag (was: an I/O / invalid-data error), with
+  `FlvDemuxStats::ended_mid_tag` set.
+- For linear PCM, ADPCM and generic-rate Nellymoser the tag header's
+  rate / size / channel bits now win over `onMetaData`
+  (`audiosamplerate` / `audiosamplesize` / `stereo`).
+- An `onMetaData` `duration` of 0 reads as "unknown" (`None`).
+- A first video tag that is a command frame no longer defines the video
+  stream; an unparsable first tag is skipped instead of failing `open`.
 
 - API hygiene: the E-RTMP / script enums `ExAudioPacketType`,
   `ExFrameType`, `ExPacketType`, `VideoCommand`, `AudioPacketModExType`,
